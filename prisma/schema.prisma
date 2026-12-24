@@ -1,0 +1,1194 @@
+// Accounting Center - Prisma schema
+// Phase 1: Request Inbox / Accounting Review / Payment Center / Payment History
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// ระบบต้นทางที่ส่ง Request เข้ามา (Petty Cash, Budget Site, ...)
+model SourceSystem {
+  id          String    @id @default(cuid())
+  code        String    @unique // PETTY_CASH, BUDGET_SITE, ...
+  name        String
+  apiKey      String    @unique
+  callbackUrl String?
+  active      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  requests    Request[]
+}
+
+/// คำขอเบิกกลาง (Central Request)
+model Request {
+  id              String   @id @default(cuid())
+  requestNo       String   @unique // เลขที่อ้างอิงกลาง เช่น REQ-6908-001
+  sourceSystemId  String
+  sourceSystem    SourceSystem @relation(fields: [sourceSystemId], references: [id])
+  sourceRequestId String   // รหัสเอกสารในระบบต้นทาง
+  sourceDocNo     String?  // เลขที่เอกสารที่แสดงผล เช่น BG56901-BG56903
+  expenseType     String   // ประเภทการเบิก เช่น ค่าใช้จ่ายเงินสดย่อย
+  project         String?  // โครงการ / หัวข้อ
+  purpose         String?  // วัตถุประสงค์
+  costCenter      String?  // รหัสและชื่องาน
+  location        String?  // แผนกใน-นอก / สถานที่
+  requesterName   String
+  departmentName  String
+  docDate         DateTime  // วันที่จัดทำเอกสาร
+  startDate       DateTime? // วันที่ไป (กรณี Budget Site / Trip)
+  endDate         DateTime? // วันที่กลับ
+  submittedAt     DateTime  @default(now()) // วันที่ส่งเข้าบัญชี
+  dueDate         DateTime  // กำหนดจ่าย
+  priority        String    @default("NORMAL") // NORMAL | URGENT
+  beneficiaryName String    // จ่ายให้ใคร
+  bankName        String?
+  bankAccountNo   String?
+  bankAccountName String?
+  estimatedAmount Float?    // ยอดรวมเงินประมาณการที่ขอเบิก (ภาพ 1)
+  totalAmount     Float
+  vatAmount       Float    @default(0)
+  whtAmount       Float    @default(0)
+  isAdvance       Boolean  @default(false) // เบิกล่วงหน้า (ต้องเคลียร์ใบเสร็จภายหลัง)
+  actualSpent     Float?   // ยอดใช้จ่ายจริงหลังเคลียร์ใบเสร็จ
+  refundAmount    Float?   // ยอดเงินทอนที่คืนบัญชี (บวก = คืนบัญชี, ลบ = เบิกเพิ่ม)
+  refundMethod    String?  // ช่องทางคืนเงิน (CASH | BANK_TRANSFER)
+  status          String   @default("PENDING_REVIEW")
+  statusReason    String?
+  reviewChecklist String?  // JSON ของ checklist ที่บัญชีตรวจแล้ว
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  items       RequestItem[]
+  attachments Attachment[]
+  approvals   ApprovalLog[]
+  payments    Payment[]
+
+  @@unique([sourceSystemId, sourceRequestId])
+  @@index([status])
+}
+
+/// รายการค่าใช้จ่าย (Line items)
+model RequestItem {
+  id                 String   @id @default(cuid())
+  requestId          String
+  request            Request  @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  lineNo             Int
+  docNo              String   // เลขที่เอกสาร เช่น PCP6908-015
+  dueDate            DateTime?
+  payerDept          String?  // แผนกผู้ใช้เงิน
+  payee              String?  // จ่ายให้ใคร
+  bankAccountNo      String?
+  description        String   // รายการชื่อค่าใช้จ่าย
+  expenseCode        String?  // รหัสค่าใช้จ่าย / ผังบัญชี
+  expenseAccountName String?  // ชื่อบัญชีค่าใช้จ่าย
+  vendorName         String?  // ชื่อเจ้าหนี้ตามบิล
+  note               String?  // คำอธิบาย
+  vatRate            Float    @default(0) // อัตรา VAT เช่น 7, 0
+  whtRate            Float    @default(0) // อัตราหัก ณ ที่จ่าย เช่น 0, 1, 3, 5
+  preVatAmount       Float    @default(0) // มูลค่าก่อน VAT
+  amount             Float    // มูลค่ารวม VAT (บาท)
+  vatAmount          Float    @default(0)
+  whtAmount          Float    @default(0)
+  attachmentName     String?  // ไฟล์แนบรายบรรทัด
+  attachmentUrl      String?
+}
+
+model Attachment {
+  id         String   @id @default(cuid())
+  requestId  String
+  request    Request  @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  fileName   String
+  fileType   String   // RECEIPT | QUOTATION | INVOICE | PAYMENT_PROOF | OTHER
+  url        String?
+  uploadedAt DateTime @default(now())
+}
+
+/// ประวัติการอนุมัติ / Audit trail ของทุกขั้นตอน
+model ApprovalLog {
+  id         String   @id @default(cuid())
+  requestId  String
+  request    Request  @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  stage      String   // SOURCE | DEPARTMENT | MANAGEMENT | ACCOUNTING_REVIEW | FINAL_APPROVAL | PAYMENT | CLEARING
+  action     String   // SUBMITTED | APPROVED | REVIEW_PASSED | RETURNED | REJECTED | PAID | ...
+  actorName  String
+  actorRole  String?
+  comment    String?
+  fromStatus String?
+  toStatus   String?
+  createdAt  DateTime @default(now())
+
+  @@index([requestId])
+}
+
+model PaymentBatch {
+  id        String    @id @default(cuid())
+  batchNo   String    @unique
+  status    String    @default("PREPARING") // PREPARING | AWAITING_CONFIRM | COMPLETED
+  note      String?
+  createdBy String
+  createdAt DateTime  @default(now())
+  payments  Payment[]
+}
+
+/// รายการจ่ายเงิน — แยกสถานะ "อนุมัติจ่าย" กับ "เงินออกจากธนาคารจริง"
+model Payment {
+  id            String        @id @default(cuid())
+  paymentNo     String        @unique
+  requestId     String
+  request       Request       @relation(fields: [requestId], references: [id])
+  batchId       String?
+  batch         PaymentBatch? @relation(fields: [batchId], references: [id])
+  amount         Float
+  method         String        @default("BANK_TRANSFER") // BANK_TRANSFER | CHEQUE | CASH
+  paymentChannel String?       // ช่องทางที่จ่าย เช่น บัญชีธนาคารบริษัท / วงเงินสดย่อย / ธนาคารเช็ค
+  status         String        @default("PENDING") // PENDING | PREPARING | AWAITING_CONFIRM | PAID | FAILED | CANCELLED
+  scheduledDate DateTime
+  paidAt        DateTime?
+  bankRef       String?
+  proofFileName String?
+  failReason    String?
+  attempt       Int           @default(1)
+  processedBy   String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([status])
+}
+
+/// ข้อมูลหลัก (Settings)
+model ExpenseCategory {
+  id          String  @id @default(cuid())
+  code        String  @unique
+  name        String
+  accountCode String?
+  active      Boolean @default(true)
+}
+
+model CompanyBankAccount {
+  id          String  @id @default(cuid())
+  bankName    String
+  accountNo   String  @unique
+  accountName String
+  active      Boolean @default(true)
+}
+
+model Counter {
+  key   String @id
+  value Int
+}
+
+// ───────────────────────── Procurement Module (จัดซื้อจัดจ้าง) ─────────────────────────
+
+/// ทะเบียนผู้ขาย / เจ้าหนี้ (Vendor Master)
+model Vendor {
+  id            String          @id @default(cuid())
+  code          String          @unique // เช่น VND-001
+  name          String
+  taxId         String?
+  contactName   String?
+  phone         String?
+  email         String?
+  address       String?
+  creditDays    Int             @default(30)
+  bankName      String?
+  bankAccountNo String?
+  active        Boolean         @default(true)
+  createdAt     DateTime        @default(now())
+
+  quotations     Quotation[]
+  purchaseOrders PurchaseOrder[]
+}
+
+/// 1. ใบขอซื้อ (PR - Purchase Request)
+model PurchaseRequest {
+  id             String                @id @default(cuid())
+  prNo           String                @unique // PR-6912-001
+  title          String
+  purpose        String?
+  departmentName String
+  requesterName  String
+  costCenter     String?
+  neededDate     DateTime
+  priority       String                @default("NORMAL") // NORMAL | URGENT
+  estimatedTotal Float                 @default(0)
+  status         String                @default("PENDING_APPROVAL") // PENDING_APPROVAL | APPROVED | RFQ_OPEN | PO_ISSUED | COMPLETED | REJECTED
+  statusReason   String?
+  approvedBy     String?
+  approvedAt     DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  items          PurchaseRequestItem[]
+  quotations     Quotation[]
+  purchaseOrders PurchaseOrder[]
+
+  @@index([status])
+}
+
+model PurchaseRequestItem {
+  id                 String          @id @default(cuid())
+  prId               String
+  pr                 PurchaseRequest @relation(fields: [prId], references: [id], onDelete: Cascade)
+  lineNo             Int
+  description        String
+  spec               String?
+  qty                Float           @default(1)
+  unit               String          @default("ชิ้น")
+  estUnitPrice       Float           @default(0)
+  estAmount          Float           @default(0)
+  expenseCode        String?
+  expenseAccountName String?
+}
+
+/// 2. ใบเสนอราคา (RFQ / Vendor Quotation) ผูกกับ PR เพื่อเปรียบเทียบราคา 1–3 เจ้า
+model Quotation {
+  id            String          @id @default(cuid())
+  quoteNo       String          // เลขที่ใบเสนอราคาผู้ขาย เช่น QT-2026-018
+  prId          String
+  pr            PurchaseRequest @relation(fields: [prId], references: [id], onDelete: Cascade)
+  vendorId      String
+  vendor        Vendor          @relation(fields: [vendorId], references: [id])
+  quoteDate     DateTime        @default(now())
+  validUntil    DateTime?
+  deliveryDays  Int             @default(7)
+  creditDays    Int             @default(30)
+  subTotal      Float           @default(0)
+  vatAmount     Float           @default(0)
+  totalAmount   Float           @default(0)
+  note          String?
+  fileName      String?
+  fileUrl       String?
+  isSelected    Boolean         @default(false)
+  createdAt     DateTime        @default(now())
+
+  items         QuotationItem[]
+  purchaseOrder PurchaseOrder?
+
+  @@index([prId])
+}
+
+model QuotationItem {
+  id          String    @id @default(cuid())
+  quotationId String
+  quotation   Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  lineNo      Int
+  description String
+  qty         Float     @default(1)
+  unit        String    @default("ชิ้น")
+  unitPrice   Float     @default(0)
+  amount      Float     @default(0)
+}
+
+/// 3. ใบสั่งซื้อ (PO - Purchase Order)
+model PurchaseOrder {
+  id              String              @id @default(cuid())
+  poNo            String              @unique // PO-6912-001
+  prId            String?
+  pr              PurchaseRequest?    @relation(fields: [prId], references: [id])
+  quotationId     String?             @unique
+  quotation       Quotation?          @relation(fields: [quotationId], references: [id])
+  vendorId        String
+  vendor          Vendor              @relation(fields: [vendorId], references: [id])
+  orderDate       DateTime            @default(now())
+  deliveryDate    DateTime
+  creditDays      Int                 @default(30)
+  subTotal        Float               @default(0)
+  vatAmount       Float               @default(0)
+  whtAmount       Float               @default(0)
+  totalAmount     Float               @default(0)
+  status          String              @default("PENDING_APPROVAL") // PENDING_APPROVAL | APPROVED | SENT | PARTIAL_RECEIVED | RECEIVED | CANCELLED
+  approvedBy      String?
+  approvedAt      DateTime?
+  note            String?
+  createdBy       String
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  items           PurchaseOrderItem[]
+  goodsReceipts   GoodsReceipt[]
+
+  @@index([status])
+}
+
+model PurchaseOrderItem {
+  id                 String        @id @default(cuid())
+  poId               String
+  po                 PurchaseOrder @relation(fields: [poId], references: [id], onDelete: Cascade)
+  lineNo             Int
+  description        String
+  qty                Float         @default(1)
+  receivedQty        Float         @default(0)
+  unit               String        @default("ชิ้น")
+  unitPrice          Float         @default(0)
+  amount             Float         @default(0)
+  expenseCode        String?
+  expenseAccountName String?
+}
+
+/// 4. ใบตรวจรับสินค้า/บริการ (GR - Goods Receipt) + เชื่อมส่งเจ้าหนี้ AP เข้า Accounting Center
+model GoodsReceipt {
+  id              String             @id @default(cuid())
+  grNo            String             @unique // GR-6912-001
+  poId            String
+  po              PurchaseOrder      @relation(fields: [poId], references: [id])
+  receivedDate    DateTime           @default(now())
+  receivedBy      String
+  invoiceNo       String?            // เลขที่ใบแจ้งหนี้/ใบกำกับภาษีผู้ขาย
+  invoiceDate     DateTime?
+  invoiceFileName String?
+  invoiceFileUrl  String?
+  totalReceived   Float              @default(0)
+  note            String?
+  status          String             @default("RECEIVED") // RECEIVED | SENT_TO_AP
+  linkedRequestId String?            // Request.id ใน Accounting Center เมื่อส่งตั้งเจ้าหนี้ AP แล้ว
+  linkedRequestNo String?
+  createdAt       DateTime           @default(now())
+
+  items           GoodsReceiptItem[]
+
+  @@index([poId])
+}
+
+model GoodsReceiptItem {
+  id          String       @id @default(cuid())
+  grId        String
+  gr          GoodsReceipt @relation(fields: [grId], references: [id], onDelete: Cascade)
+  poItemId    String?
+  lineNo      Int
+  description String
+  orderedQty  Float        @default(0)
+  receivedQty Float        @default(0)
+  unit        String       @default("ชิ้น")
+  unitPrice   Float        @default(0)
+  amount      Float        @default(0)
+}
+
+// ───────────────────────── Office Requisition, Asset & Repair Module (M1–M7) ─────────────────────────
+
+/// M1: ผู้ใช้งานและบทบาท (5 Roles: EMPLOYEE, APPROVER, ADMIN_STOCK, TECHNICIAN, SECURITY)
+model OfficeUser {
+  id         String   @id @default(cuid())
+  empCode    String   @unique // EMP-001
+  name       String
+  department String
+  role       String   @default("EMPLOYEE") // EMPLOYEE | APPROVER | ADMIN_STOCK | TECHNICIAN | SECURITY
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+
+  heldAssets        OfficeAsset[]        @relation("AssetHolder")
+  requisitions      OfficeRequisition[]  @relation("ReqRequester")
+  reportedTickets   OfficeRepairTicket[] @relation("TicketReporter")
+  assignedTickets   OfficeRepairTicket[] @relation("TicketTechnician")
+}
+
+/// M2: รายการสินค้าหลัก (แยก 2 ประเภท: CONSUMABLE | RETURNABLE_ASSET)
+model OfficeItem {
+  id          String   @id @default(cuid())
+  sku         String   @unique // CON-001 | AST-CAT-001
+  name        String
+  category    String   // วัสดุสิ้นเปลือง | หมึกพิมพ์ | คอมพิวเตอร์ | อุปกรณ์นำเสนอ | โทรศัพท์บริษัท
+  itemType    String   @default("CONSUMABLE") // CONSUMABLE | RETURNABLE_ASSET
+  unit            String   @default("ชิ้น")
+  unitPrice       Float    @default(0)
+  maintenanceType String   @default("ไม่ต้องบำรุงรักษา")
+  imageUrl        String?
+  qtyOnHand       Float    @default(0)
+  qtyReserved Float    @default(0)
+  minStock    Float    @default(5)
+  location    String?  // คลังสำนักงานชั้น 2 / ตู้ A1
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  assets       OfficeAsset[]
+  movements    OfficeStockMovement[]
+  reqItems     OfficeRequisitionItem[]
+
+  @@index([itemType])
+}
+
+/// M2: ครุภัณฑ์/ทรัพย์สินรายชิ้น (Serialized Returnable Asset)
+model OfficeAsset {
+  id              String    @id @default(cuid())
+  assetCode       String    @unique // AST-NB-001
+  serialNumber    String    @unique // SN-LEN-2026-001
+  qrCode          String    @unique // QR-AST-NB-001
+  itemId          String
+  item            OfficeItem @relation(fields: [itemId], references: [id])
+  status          String    @default("AVAILABLE") // AVAILABLE | RESERVED | IN_USE | EXTERNAL_USE | UNDER_REPAIR | DAMAGED | DISPOSED
+  currentHolderId String?
+  currentHolder   OfficeUser? @relation("AssetHolder", fields: [currentHolderId], references: [id])
+  warrantyEndDate DateTime?
+  conditionNote   String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  reqItems      OfficeRequisitionItem[]
+  repairTickets OfficeRepairTicket[] @relation("RepairMainAsset")
+  loanerTickets OfficeRepairTicket[] @relation("RepairLoanerAsset")
+
+  @@index([status])
+  @@index([currentHolderId])
+}
+
+/// M2: Stock Card — ประวัติความเคลื่อนไหวสต็อกเข้า-ออก
+model OfficeStockMovement {
+  id           String     @id @default(cuid())
+  itemId       String
+  item         OfficeItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  moveType     String     // STOCK_IN | ISSUE | ADJUST_IN | ADJUST_OUT | RESERVE | RELEASE
+  qty          Float
+  balanceAfter Float
+  refNo        String?
+  reason       String?
+  actorName    String
+  createdAt    DateTime   @default(now())
+
+  @@index([itemId])
+}
+
+/// M3 & M4: ใบเบิกของภายใน (INTERNAL) & ใบเบิกออกภายนอก / Gate Pass (EXTERNAL_GATE_PASS)
+model OfficeRequisition {
+  id               String    @id @default(cuid())
+  reqNo            String    @unique // OFF-6912-001 | GP-6912-001
+  reqType          String    @default("INTERNAL") // INTERNAL | EXTERNAL_GATE_PASS
+  requesterId      String
+  requester        OfficeUser @relation("ReqRequester", fields: [requesterId], references: [id])
+  departmentName   String
+  purpose          String
+  destination      String?   // สถานที่นำไปใช้ (สำหรับ Gate Pass)
+  outDate          DateTime?
+  dueDate          DateTime? // กำหนดวันคืน (สำหรับ Gate Pass / Asset)
+  approvalSteps    Int       @default(1) // 1 = ภายใน, 2 = ออกภายนอก
+  currentStep      Int       @default(0)
+  approvedByStep1  String?
+  approvedByStep2  String?
+  status           String    @default("PENDING_APPROVAL") // DRAFT | PENDING_APPROVAL | APPROVED | ISSUED | PARTIAL_RETURNED | RETURNED | OVERDUE | REJECTED | CANCELLED
+  statusReason     String?
+  gatePassQr       String?   @unique // QR-GP-6912-001
+  signedBy         String?   // Digital Sign-off ผู้รับของ
+  signedAt         DateTime?
+  checkoutBy       String?   // Security รปภ. ตรวจออก
+  checkedOutAt     DateTime?
+  checkoutPhotoUrl String?
+  checkinBy        String?   // Security รปภ. ตรวจกลับเข้า
+  checkedInAt      DateTime?
+  checkinPhotoUrl  String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  items OfficeRequisitionItem[]
+
+  @@index([reqType, status])
+}
+
+model OfficeRequisitionItem {
+  id              String            @id @default(cuid())
+  requisitionId   String
+  requisition     OfficeRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  itemType        String            // CONSUMABLE | RETURNABLE_ASSET
+  itemId          String?
+  item            OfficeItem?       @relation(fields: [itemId], references: [id])
+  assetId         String?
+  asset           OfficeAsset?      @relation(fields: [assetId], references: [id])
+  qtyRequested    Float             @default(1)
+  qtyIssued       Float             @default(0)
+  qtyReturned     Float             @default(0)
+  returnCondition String?
+}
+
+/// M5: ใบแจ้งซ่อมภายใน (Internal Repair Ticket)
+model OfficeRepairTicket {
+  id            String       @id @default(cuid())
+  ticketNo      String       @unique // REP-6912-001
+  assetId       String
+  asset         OfficeAsset  @relation("RepairMainAsset", fields: [assetId], references: [id])
+  loanerAssetId String?
+  loanerAsset   OfficeAsset? @relation("RepairLoanerAsset", fields: [loanerAssetId], references: [id])
+  reporterId    String
+  reporter      OfficeUser   @relation("TicketReporter", fields: [reporterId], references: [id])
+  technicianId  String?
+  technician    OfficeUser?  @relation("TicketTechnician", fields: [technicianId], references: [id])
+  priority      String       @default("MEDIUM") // LOW | MEDIUM | HIGH
+  issueDesc     String
+  photoUrl      String?
+  vendorName    String?
+  repairCost    Float        @default(0)
+  partsUsed     String?
+  resolution    String?
+  previousAssetStatus String @default("AVAILABLE") // เก็บสถานะเดิมก่อนส่งซ่อม (AVAILABLE | IN_USE)
+  status        String       @default("OPEN") // OPEN | ASSIGNED | IN_PROGRESS | WAITING_PARTS | EXTERNAL_VENDOR | COMPLETED | CLOSED
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  closedAt      DateTime?
+
+  @@index([status])
+}
+
+/// M6: ระบบแจ้งเตือน (LOW_STOCK | OVERDUE | APPROVAL | REPAIR)
+model OfficeNotification {
+  id         String   @id @default(cuid())
+  type       String   // APPROVAL | REPAIR | LOW_STOCK | OVERDUE
+  title      String
+  message    String
+  targetRole String   @default("ALL") // ALL | EMPLOYEE | APPROVER | ADMIN_STOCK | TECHNICIAN | SECURITY
+  refUrl     String?
+  isRead     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  @@index([isRead])
+}
+
+/// M6: Audit Log บันทึกทุกการสร้าง แก้ไข อนุมัติ และตัดสต็อก
+model OfficeAuditLog {
+  id        String   @id @default(cuid())
+  module    String   // INVENTORY | REQUISITION | GATE_PASS | REPAIR
+  action    String
+  refNo     String?
+  actorName String
+  actorRole String
+  detail    String
+  createdAt DateTime @default(now())
+
+  @@index([module])
+}
+
+// ───────────────────────── HR & บุคลากร (Human Soft ERP) ─────────────────────────
+
+/// ทะเบียนประวัติพนักงานครบ 6 แท็บ (ขึ้นทะเบียน / ติดต่อ / บัญชีธนาคาร / การศึกษา / เอกสาร-สัญญาจ้าง / เงินเดือน)
+model HrEmployee {
+  id                 String   @id @default(cuid())
+  seqNo              Int      @default(1)
+  empCode            String   @unique // เช่น EMP-2024-0042, 001
+  startDate          DateTime
+  employmentStatus   String   @default("PROBATION") // PROBATION | FULL_TIME | CONTRACT | RESIGNED
+  position           String
+  department         String
+  branch             String   @default("สำนักงานใหญ่ กรุงเทพมหานคร")
+  vendorType         String?  @default("001 - พนักงานเงินเดือนปกติ")
+  deptDocCode        String?
+
+  // Tab 1: ข้อมูลส่วนบุคคล & สุขภาพ
+  titleTh            String   @default("นาย")
+  firstNameTh        String
+  lastNameTh         String
+  nicknameTh         String?
+  titleEn            String?  @default("Mr.")
+  firstNameEn        String?
+  lastNameEn         String?
+  nicknameEn         String?
+  hrNote             String?
+  idCardNo           String   @unique
+  passportNo         String?
+  birthDate          DateTime?
+  nationality        String?  @default("ไทย")
+  religion           String?  @default("พุทธ")
+  birthCountry       String?  @default("ไทย (Thailand)")
+  birthProvince      String?
+  birthDistrict      String?
+  birthSubdistrict   String?
+  birthPlace         String?
+  heightCm           Float?
+  weightKg           Float?
+  bloodGroup         String?
+  medicalCondition   String?  @default("ไม่มี")
+
+  // Tab 2: ข้อมูลการติดต่อ & ที่อยู่
+  phonePrimary       String
+  phoneSecondary     String?
+  chatAppId          String?
+  personalEmail      String?
+  corporateEmail     String?
+  emergencyContacts  String   @default("[]") // JSON: [{name, relation, phone, address}]
+  registeredAddress  String   @default("{}") // JSON: {postalCode, houseNo, moo, building, soi, road, subdistrict, district, province}
+  currentAddress     String   @default("{}") // JSON: {sameAsRegistered, housingStatus, distanceKm, commuteType, postalCode, ...}
+
+  // Tab 3: บัญชีธนาคาร
+  bankProvider       String   @default("ธนาคารกสิกรไทย (KBANK)")
+  bankAccountNo      String?
+  bankAccountName    String?
+  bankBranch         String?
+  bankAccountType    String   @default("SAVINGS") // SAVINGS | CURRENT
+  bankBookFile       String?
+
+  // Tab 4 & 5: การศึกษา ใบรับรอง และเอกสารสมัครงาน-สัญญาจ้าง (JSON arrays)
+  educations         String   @default("[]") // JSON: [{level, institution, major, gpa, gradYear, docStatus}]
+  certifications     String   @default("[]") // JSON: [{name, issuer, year, fileName}]
+  documents          String   @default("[]") // JSON: [{key, label, fileName, fileSize, uploadedAt, status}]
+  contractSignedOrg  Boolean  @default(true)
+  contractSignedEmp  Boolean  @default(false)
+
+  // Tab 6: สัญญาจ้างและโครงสร้างเงินเดือน
+  contractStartDate  DateTime?
+  probationDays      Int      @default(119)
+  workSchedule       String   @default("ทำงานจันทร์ - ศุกร์ (09:00 - 18:00 น.) Flexible")
+  otEligible         Boolean  @default(true)
+  noticePeriod       String   @default("30 วันตามกฎหมายแรงงาน")
+  baseSalary         Float    @default(0)
+  positionAllowance  Float    @default(0)
+  skillAllowance     Float    @default(0)
+  transportAllowance Float    @default(0)
+  colaAllowance      Float    @default(0)
+  payrollCycle       String   @default("ตัดรอบวันที่ 25 จ่ายสิ้นเดือน")
+
+  // ข้อมูลเสริมสำหรับหน้าโปรไฟล์ (KPI / สิทธิวันลา)
+  annualLeaveQuota   Float    @default(12)
+  annualLeaveUsed    Float    @default(0)
+  businessLeaveQuota Float    @default(6)
+  businessLeaveUsed  Float    @default(0)
+  unpaidLeaveQuota   Float    @default(6)
+  unpaidLeaveUsed    Float    @default(0)
+  sickLeaveQuota     Float    @default(30)
+  sickLeaveUsed      Float    @default(0)
+  kpiGrade           String   @default("A")
+  kpiScore           Float    @default(4.6)
+  attendanceRate     Float    @default(99.0)
+
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  attendances        HrAttendance[]
+  leaveRequests      HrLeaveRequest[]
+  otAllowances       HrOtAllowance[]
+
+  @@index([department])
+  @@index([employmentStatus])
+}
+
+/// บันทึกเวลาเข้า-ออกงานรายวัน
+model HrAttendance {
+  id         String     @id @default(cuid())
+  employeeId String
+  employee   HrEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  workDate   DateTime
+  checkIn    String?    // เช่น "08:52"
+  checkOut   String?    // เช่น "18:10"
+  workHours  Float      @default(8)
+  status     String     @default("ON_TIME") // ON_TIME | LATE | WFH | LEAVE | ABSENT
+  location   String?    @default("สำนักงานใหญ่")
+  note       String?
+  createdAt  DateTime   @default(now())
+
+  @@index([workDate])
+  @@index([employeeId])
+}
+
+/// คำขอลาหยุด
+model HrLeaveRequest {
+  id           String     @id @default(cuid())
+  leaveNo      String     @unique
+  employeeId   String
+  employee     HrEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveType    String     // ANNUAL | BUSINESS | SICK | UNPAID
+  startDate    DateTime
+  endDate      DateTime
+  days           Float
+  reason         String
+  attachmentUrl  String?
+  attachmentName String?
+  status         String     @default("PENDING") // PENDING | APPROVED | REJECTED
+  approvedBy   String?
+  statusReason String?
+  createdAt    DateTime   @default(now())
+
+  @@index([status])
+  @@index([employeeId])
+}
+
+/// คำขอเบี้ยเลี้ยงและค่าล่วงเวลา (OT)
+model HrOtAllowance {
+  id          String     @id @default(cuid())
+  otNo        String     @unique
+  employeeId  String
+  employee    HrEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  workDate    DateTime
+  otType      String     // OT_1_5X | OT_2X | OT_3X | ALLOWANCE_SITE | ALLOWANCE_TRIP
+  hours       Float      @default(0)
+  rateAmount  Float      @default(0) // ยอดเงินคำนวณหรือเหมาจ่าย
+  project     String?
+  reason      String
+  status      String     @default("PENDING") // PENDING | APPROVED | REJECTED
+  approvedBy  String?
+  createdAt   DateTime   @default(now())
+
+  @@index([status])
+  @@index([employeeId])
+}
+
+/// วันหยุดประจำปีบริษัท
+model HrHoliday {
+  id          String   @id @default(cuid())
+  date        DateTime
+  nameTh      String
+  nameEn      String?
+  holidayType String   @default("PUBLIC") // PUBLIC | SUBSTITUTE | COMPANY
+  yearBe      Int      @default(2569)
+  createdAt   DateTime @default(now())
+
+  @@index([date])
+}
+
+// ───────────────────────── คลังสินค้าและพัสดุ (8-Module End-to-End Inventory & Warranty) ─────────────────────────
+
+/// 7.2 ตั้งค่าคลังย่อยและตำแหน่งจัดเก็บ (คลังขาย / คลังเช่า / คลังรถช่าง / กักกัน / ของเสีย)
+model InvWarehouse {
+  id             String   @id @default(cuid())
+  code           String   @unique // WH-NEW | WH-INK | WH-RENTAL | VAN-01 | VAN-02 | WH-QUARANTINE | WH-DEFECTIVE
+  name           String
+  whType         String   // SALES | CONSUMABLE | RENTAL | VAN | QUARANTINE | DEFECTIVE
+  defaultZone    String   @default("Zone A / Shelf 1 / Bin 01")
+  technicianName String?  // กรณีเป็นคลังรถช่าง (Van Stock)
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  @@index([whType])
+}
+
+/// 7.1 ทะเบียนสินค้า (Hardware / Consumable / Part) + รูปภาพ + Barcode Mapping + Min-Max
+model InvProduct {
+  id              String   @id @default(cuid())
+  sku             String   @unique
+  name            String
+  brand           String?
+  itemClass       String   @default("HARDWARE") // HARDWARE | CONSUMABLE | PART
+  category        String   @default("เครื่องปริ้นเตอร์")
+  trackingType    String   @default("SERIALIZED") // SERIALIZED (คุม SN) | CONSUMABLE_FEFO (คุม Lot/Exp)
+  unit            String   @default("เครื่อง")
+  costPrice       Float    @default(0)
+  sellPrice       Float    @default(0)
+  minStock        Float    @default(3)  // Reorder Point (Min)
+  maxStock        Float    @default(20) // Max Stock
+  warrantyMonths  Int      @default(12)
+  defaultLocation String   @default("Zone A / Shelf 1 / Bin 01")
+  companyBarcode  String   @unique
+  vendorBarcode   String?
+  imageUrl        String?
+  description     String?
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  balances        InvStockBalance[]
+  serialUnits     InvSerialUnit[]
+  stockCards      InvStockCard[]
+  outboundItems   InvOutboundItem[]
+  putAwayTasks    InvPutAwayTask[]
+  compatAsMachine InvCompatibility[] @relation("CompatMachine")
+  compatAsSupply  InvCompatibility[] @relation("CompatSupply")
+
+  @@index([itemClass])
+  @@index([vendorBarcode])
+}
+
+/// 7.1 ตารางผูกความสัมพันธ์ (Compatibility Matrix): เครื่องรุ่นไหนใช้หมึก/อะไหล่ตัวไหนได้บ้าง
+model InvCompatibility {
+  id          String     @id @default(cuid())
+  machineId   String
+  machine     InvProduct @relation("CompatMachine", fields: [machineId], references: [id], onDelete: Cascade)
+  supplyId    String
+  supply      InvProduct @relation("CompatSupply", fields: [supplyId], references: [id], onDelete: Cascade)
+  note        String?
+  createdAt   DateTime   @default(now())
+
+  @@unique([machineId, supplyId])
+}
+
+/// ยอดคงเหลือรายคลัง + Lot / วันหมดอายุ (FEFO) + ตำแหน่งจัดเก็บ
+model InvStockBalance {
+  id          String     @id @default(cuid())
+  productId   String
+  product     InvProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouse   String     // อ้างอิง InvWarehouse.code
+  lotNo       String     @default("DEFAULT")
+  locationBin String     @default("Zone A / Shelf 1 / Bin 01")
+  expiryDate  DateTime?
+  qtyOnHand   Float      @default(0)
+  receivedAt  DateTime   @default(now()) // ใช้คำนวณ Aging / Dead Stock
+  updatedAt   DateTime   @updatedAt
+
+  @@unique([productId, warehouse, lotNo])
+  @@index([warehouse])
+}
+
+/// ทะเบียน Serial Number รายเครื่อง + สถานะชีวิตเครื่อง + ประกันศูนย์/ประกันลูกค้า + สินทรัพย์เช่า
+model InvSerialUnit {
+  id                  String     @id @default(cuid())
+  serialNo            String     @unique
+  productId           String
+  product             InvProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouse           String     @default("WH-NEW")
+  locationBin         String?    @default("Zone A / Shelf 1 / Bin 01")
+  // READY_TO_SELL | IN_RENTAL | DEMO_SWAP | QUARANTINE | UNDER_REPAIR | DEFECTIVE | SOLD | DISPOSED
+  unitStatus          String     @default("READY_TO_SELL")
+  grnNo               String?
+  poNo                String?
+  outboundDocNo       String?
+  contractNo          String?    // เลขที่สัญญาเช่า / SO
+  customerName        String?
+  isAsset             Boolean    @default(false) // Fixed Asset (Rental Pool / Loan)
+  assetCode           String?
+  loanDueDate         DateTime?
+
+  // ประกันศูนย์ (Vendor Warranty เริ่มตอน GR) + ประกันลูกค้า (เปิดเมื่อติดตั้งจริง)
+  vendorWarrantyStart DateTime?
+  warrantyStatus      String     @default("NOT_SOLD") // NOT_SOLD | PENDING_INSTALL | ACTIVE | EXPIRED
+  installedDate       DateTime?
+  installedBy         String?
+  installLocation     String?
+  installDocFile      String?
+  warrantyStartDate   DateTime?
+  warrantyEndDate     DateTime?
+  note                String?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  events              InvSerialEvent[]
+
+  @@index([warehouse])
+  @@index([warrantyStatus])
+  @@index([unitStatus])
+}
+
+/// 6.1 S/N Timeline: ประวัติรายเครื่องตั้งแต่รับเข้า ย้ายคลัง ส่งลูกค้า สลับเครื่อง จนถึงซ่อม
+model InvSerialEvent {
+  id           String        @id @default(cuid())
+  serialUnitId String
+  serialUnit   InvSerialUnit @relation(fields: [serialUnitId], references: [id], onDelete: Cascade)
+  eventType    String        // GR_IN | PUT_AWAY | TRANSFER | FIXED_ASSET | SALE | RENTAL | INSTALL_WARRANTY | SERVICE | RETURN | SWAP | RMA
+  refDocNo     String?
+  fromLoc      String?
+  toLoc        String?
+  detail       String
+  actorName    String
+  createdAt    DateTime      @default(now())
+
+  @@index([serialUnitId])
+}
+
+/// 2.2 Put-away List: รายการสินค้ารอจัดเก็บเข้าชั้นวาง (Zone / Shelf / Bin)
+model InvPutAwayTask {
+  id                String     @id @default(cuid())
+  grnNo             String
+  poNo              String?
+  productId         String
+  product           InvProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouse         String
+  qty               Float
+  lotNo             String?
+  serialList        String?
+  suggestedLocation String
+  actualLocation    String?
+  status            String     @default("PENDING") // PENDING | DONE
+  completedBy       String?
+  completedAt       DateTime?
+  createdAt         DateTime   @default(now())
+
+  @@index([status])
+}
+
+/// 4.1 & 4.2 Stock Transfer & Van Stock Replenishment + Fixed Asset Approval Flow
+model InvTransferOrder {
+  id                  String   @id @default(cuid())
+  transferNo          String   @unique
+  transferType        String   // NORMAL | RENTAL_FIXED_ASSET | VAN_REPLENISH
+  fromWarehouse       String
+  toWarehouse         String
+  productId           String
+  productSku          String
+  productName         String
+  qty                 Float
+  serialNos           String?
+  lotNo               String?
+  fixedAssetRequested Boolean  @default(false) // ส่งคำสั่งให้บัญชีเปลี่ยนเป็น Fixed Asset
+  accountingRefNo     String?
+  status              String   @default("COMPLETED") // PENDING_APPROVAL | COMPLETED | REJECTED
+  requestedBy         String
+  approvedBy          String?
+  note                String?
+  createdAt           DateTime @default(now())
+
+  @@index([status])
+  @@index([transferType])
+}
+
+/// สต๊อกการ์ด (ใบฟ้า — Blue Stock Card)
+model InvStockCard {
+  id           String     @id @default(cuid())
+  cardNo       String
+  productId    String
+  product      InvProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouse    String
+  moveType     String     // GRN_IN | TRANSFER_OUT | TRANSFER_IN | SALE_OUT | RENTAL_OUT | CLICK_CHARGE_OUT | SERVICE_OUT | RETURN_IN | RMA_OUT | RMA_IN | COUNT_ADJUST
+  qtyIn        Float      @default(0)
+  qtyOut       Float      @default(0)
+  balanceAfter Float      @default(0)
+  unitCost     Float      @default(0)
+  lotNo        String?
+  serialList   String?
+  refDocNo     String?
+  note         String?
+  actorName    String
+  createdAt    DateTime   @default(now())
+
+  @@index([productId, warehouse])
+  @@index([refDocNo])
+}
+
+/// 3.1 & 3.2 เอกสารจ่ายออก (ขายขาด SO / ส่งมอบเครื่องเช่า / เบิกหมึก Click Charge FEFO / เบิกซ่อม Job Order)
+model InvOutboundDoc {
+  id                   String            @id @default(cuid())
+  docNo                String            @unique
+  salesDocNo           String?
+  contractNo           String?           // เลขที่สัญญาเช่า / สัญญา Click Charge
+  jobOrderNo           String?           // เลขที่ใบแจ้งซ่อม (Service Job Order)
+  targetSerialNo       String?           // S/N เครื่องของลูกค้า (ใช้ตรวจ Compatibility Guardrail)
+  compatibilityWarning String?           // แจ้งเตือนหากเบิกสินค้านอก Compatibility Matrix
+  outboundType         String            // SALE | RENTAL | CLICK_CHARGE | SERVICE_JOB
+  customerName         String
+  customerAddr         String?
+  contactName          String?
+  project              String?
+  dueDate              DateTime?
+  subTotal             Float             @default(0)
+  vatAmount            Float             @default(0)
+  totalAmount          Float             @default(0)
+  status               String            @default("ISSUED") // ISSUED | PARTIAL_RETURNED | RETURNED | COMPLETED
+  note                 String?
+  createdBy            String
+  createdAt            DateTime          @default(now())
+
+  items                InvOutboundItem[]
+
+  @@index([outboundType])
+  @@index([status])
+}
+
+model InvOutboundItem {
+  id          String         @id @default(cuid())
+  docId       String
+  doc         InvOutboundDoc @relation(fields: [docId], references: [id], onDelete: Cascade)
+  productId   String
+  product     InvProduct     @relation(fields: [productId], references: [id])
+  warehouse   String         @default("WH-NEW")
+  qty         Float
+  unitPrice   Float          @default(0)
+  amount      Float          @default(0)
+  lotNo       String?
+  serialNos   String?
+  returnedQty Float          @default(0)
+}
+
+/// 5.1 Customer Return & Swap และ 5.2 Supplier RMA Claim
+model InvReturnRma {
+  id             String   @id @default(cuid())
+  docNo          String   @unique // RET-... | RMA-...
+  recordType     String   // CUSTOMER_RETURN_SWAP | SUPPLIER_RMA
+  serialNo       String?  // S/N เครื่องคืน หรือ อะไหล่เสีย
+  swapSerialNo   String?  // S/N เครื่องสำรองที่นำไปสลับให้ลูกค้า (Swap)
+  productSku     String
+  productName    String
+  qty            Float    @default(1)
+  partyName      String   // ชื่อลูกค้า (Return) หรือ ชื่อ Supplier/ศูนย์ (RMA)
+  reason         String
+  disposition    String   @default("QUARANTINE") // QUARANTINE | REFURBISHED_DEMO | UNDER_REPAIR | DEFECTIVE | DISPOSED
+  status         String   @default("OPEN") // OPEN | EVALUATED | WAITING_SEND | SENT_VENDOR | RECEIVED_BACK | CLOSED
+  actorName      String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([recordType])
+  @@index([status])
+}
+
+/// 6.2 บันทึกตรวจนับสินค้า (Cycle Count / Full Count) พร้อม Flow อนุมัติปรับปรุงยอดส่งบัญชี
+model InvStockCount {
+  id             String   @id @default(cuid())
+  countNo        String   @unique
+  countType      String   @default("CYCLE") // CYCLE | FULL
+  warehouse      String
+  productId      String?
+  productSku     String
+  productName    String
+  barcodeUsed    String
+  systemQty      Float
+  countedQty     Float
+  variance       Float
+  costImpact     Float    @default(0) // มูลค่าผลต่างส่งบัญชีเมื่ออนุมัติ
+  approvalStatus String   @default("NO_VARIANCE") // NO_VARIANCE | PENDING_APPROVAL | APPROVED | REJECTED
+  adjusted       Boolean  @default(false)
+  note           String?
+  countedBy      String
+  approvedBy     String?
+  createdAt      DateTime @default(now())
+
+  @@index([approvalStatus])
+}
+
+// ───────────────────────── Customer Service & Field Service (M1 - M6) ─────────────────────────
+
+/// M1.1 ข้อมูลลูกค้าและสถานที่ (Customer & Site)
+model CsCustomer {
+  id          String   @id @default(cuid())
+  code        String   @unique // เช่น CUST-001
+  companyName String
+  branchName  String   @default("สำนักงานใหญ่")
+  address     String
+  gpsLatLng   String?  // เช่น "12.7812, 101.6524"
+  zone        String   @default("กรุงเทพฯ และปริมณฑล")
+  contactName String
+  phone       String
+  lineId      String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  machines    CsMachineContract[]
+  tickets     CsTicket[]
+}
+
+/// M1.2 ทะเบียนเครื่องและสัญญา (Machine & Contract Registry) เชื่อมโยง S/N กับคลังสินค้า
+model CsMachineContract {
+  id                  String     @id @default(cuid())
+  machineCode         String     @unique // เช่น MC-001
+  serialNo            String     @unique
+  productSku          String
+  modelName           String
+  customerId          String
+  customer            CsCustomer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  contractNo          String?
+  contractType        String     @default("RENTAL") // RENTAL | SOLD | PMA
+  warrantyStart       DateTime?
+  warrantyEnd         DateTime?
+  pmCycleMonths       Int        @default(3) // รอบเข้า PM (ทุกกี่เดือน)
+  nextPmDate          DateTime?
+  countpageDay        Int        @default(25) // วันที่จดมิเตอร์ประจำเดือน
+  lastBwMeter         Int        @default(0) // มิเตอร์ขาว-ดำเดือนก่อน
+  lastColorMeter      Int        @default(0) // มิเตอร์สีเดือนก่อน
+  bwRate              Float      @default(0.35) // ค่าบริการขาว-ดำ/แผ่น (บาท)
+  colorRate           Float      @default(2.5)  // ค่าบริการสี/แผ่น (บาท)
+  qrCode              String     @unique // QR ติดหน้าเครื่องให้ลูกค้าสแกนแจ้งซ่อม
+  status              String     @default("ACTIVE") // ACTIVE | PENDING_INSTALL | IN_WORKSHOP | RETIRED
+  createdAt           DateTime   @default(now())
+
+  tickets             CsTicket[]
+  countpageLogs       CsCountpageLog[]
+
+  @@index([customerId])
+}
+
+/// M1.3 ข้อมูลช่างและพื้นที่รับผิดชอบ (Technician Master) ผูกกับ Van Stock ในคลัง
+model CsTechnician {
+  id             String   @id @default(cuid())
+  techCode       String   @unique // TECH-01
+  name           String
+  phone          String
+  skills         String   @default("ซ่อม, ติดตั้ง, PMA") // ความถนัด
+  zone           String   @default("กรุงเทพฯ และปริมณฑล")
+  vanWarehouse   String?  // ผูกรหัสคลังรถช่าง เช่น VAN-01, VAN-02
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  tickets        CsTicket[]
+}
+
+/// M2, M3, M4: ใบแจ้งซ่อม / ใบงานช่าง & E-Form 6 ประเภท (Testing / Install / Repair / Countpage / PMA / Helpdesk)
+model CsTicket {
+  id                String             @id @default(cuid())
+  ticketNo          String             @unique // CS-6912-001
+  channel           String             @default("CALL") // CALL | LINE_QR | AUTO_PLAN
+  jobType           String             @default("REPAIR") // TESTING | INSTALL | REPAIR | COUNTPAGE | PMA | HELPDESK
+  priority          String             @default("NORMAL") // LOW | NORMAL | HIGH | URGENT
+  customerId        String
+  customer          CsCustomer         @relation(fields: [customerId], references: [id])
+  machineId         String?
+  machine           CsMachineContract? @relation(fields: [machineId], references: [id])
+  serialNo          String?            // S/N ที่ซ่อม หรือ S/N ที่เบิกจากคลังไปติดตั้ง
+  technicianId      String?
+  technician        CsTechnician?      @relation(fields: [technicianId], references: [id])
+  scheduledDate     DateTime?          // วันที่นัดหมายบน Dispatch Calendar
+  scheduledSlot     String?            // เช่น "09:00 - 12:00"
+  issueSummary      String
+  // OPEN | DISPATCHED | EN_ROUTE | ON_SITE | WAITING_PARTS | COMPLETED | CLOSED
+  status            String             @default("OPEN")
+  slaTargetHours    Int                @default(4)
+  openedAt          DateTime           @default(now())
+  travelStartedAt   DateTime?
+  checkedInAt       DateTime?
+  checkedInGps      String?
+  checkedOutAt      DateTime?
+  completedAt       DateTime?
+
+  // M4: Dynamic E-Form Data (JSON เก็บข้อมูลเฉพาะแต่ละ E-Form 1.1 - 1.6)
+  eformData         String             @default("{}")
+  usedPartSku       String?            // อะไหล่/หมึกที่เบิกตัดจาก Van Stock (E-Form 1.3)
+  usedPartQty       Float              @default(0)
+  photoBefore       String?
+  photoAfter        String?
+  customerSignedBy  String?
+  customerSignature String?            // Data URL ลายเซ็นลูกค้าบนหน้าจอ
+  signedAt          DateTime?
+  createdBy         String             @default("เจ้าหน้าที่ CS")
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([status])
+  @@index([jobType])
+  @@index([technicianId])
+  @@index([scheduledDate])
+}
+
+/// M4 (1.4) & M6: ประวัติจดมิเตอร์ Countpage สำหรับ Export ส่งบัญชีออกบิลรายเดือน
+model CsCountpageLog {
+  id              String            @id @default(cuid())
+  billingMonth    String            // เช่น "2569-12"
+  machineId       String
+  machine         CsMachineContract @relation(fields: [machineId], references: [id], onDelete: Cascade)
+  ticketNo        String?
+  prevBw          Int               @default(0)
+  currBw          Int               @default(0)
+  usedBw          Int               @default(0)
+  prevColor       Int               @default(0)
+  currColor       Int               @default(0)
+  usedColor       Int               @default(0)
+  estimatedAmount Float             @default(0)
+  meterPhotoFile  String?
+  recordedBy      String
+  recordedAt      DateTime          @default(now())
+
+  @@index([billingMonth])
+}
+
+/// M5: ส่งซ่อมภายในบริษัทฯ (Internal Workshop + Pick-up/Loaner) & ส่งเคลม Partner (RMA)
+model CsWorkshopClaim {
+  id                String    @id @default(cuid())
+  docNo             String    @unique // WKS-6912-001 | CLM-6912-001
+  claimType         String    // INTERNAL_WORKSHOP | PARTNER_CLAIM
+  ticketNo          String?
+  customerName      String
+  serialNo          String
+  modelName         String
+  loanerSerialNo    String?   // เครื่องสำรองที่ทิ้งไว้ให้ลูกค้า (Loaner)
+  pickupCondition   String?   // สภาพเครื่องตอนรับกลับ
+  // INTERNAL_WORKSHOP: RECEIVED | REPAIRING | QC_TESTING | READY_DELIVERY | DELIVERED
+  // PARTNER_CLAIM: WAITING_SEND | SENT_PARTNER | PARTNER_PROCESSING | RECEIVED_BACK
+  status            String    @default("RECEIVED")
+  partnerName       String?   // ชื่อ Partner/Vendor (กรณีส่งเคลม)
+  assignedTech      String?
+  partsUsed         String?
+  qcResult          String?   // PASS | FAIL
+  dueDate           DateTime? // กำหนดส่งเคลม/ซ่อมเสร็จ (แจ้งเตือนเกินกำหนด)
+  note              String?
+  createdBy         String
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([claimType])
+  @@index([status])
+}
+
+
+
+
+
